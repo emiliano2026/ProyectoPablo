@@ -1,4 +1,5 @@
 import os
+import glob
 import tempfile
 
 import gdown
@@ -14,20 +15,25 @@ st.set_page_config(
 )
 
 # ============================================================
-# CONFIGURACIÓN DE ARCHIVOS EN GOOGLE DRIVE
+# CONFIGURACIÓN: carpeta pública de Google Drive con los CSV
 # ------------------------------------------------------------
-# Abrí cada CSV en Drive y copiá el ID desde la URL:
-#   https://drive.google.com/file/d/<ESTE_ES_EL_ID>/view
-# La carpeta debe estar compartida como "Cualquier persona con el enlace".
+# La carpeta debe estar compartida como
+# "Cualquier persona con el enlace puede ver".
 # ============================================================
-CSV_IDS = {
-    "consumo_electricidad": "REEMPLAZAR_ID_CONSUMO_ELECTRICIDAD",
-    "intermedia_electricidad": "REEMPLAZAR_ID_INTERMEDIA_ELECTRICIDAD",
-    "consumo_gas": "REEMPLAZAR_ID_CONSUMO_GAS",
-    "intermedia_gas": "REEMPLAZAR_ID_INTERMEDIA_GAS",
-}
+CARPETA_DRIVE_URL = (
+    "https://drive.google.com/drive/folders/1pRSys-LCNFFrGpyqubwFNO74LFZcySph"
+)
 
 ANIOS_OBJETIVO = [2019, 2025]
+
+# Palabras clave para clasificar automáticamente cada CSV por su nombre.
+# Si algún archivo no se detecta, revisá el diagnóstico en la app y ajustá acá.
+PATRONES = {
+    "consumo_electricidad":    lambda n: "consumo" in n and ("elec" in n),
+    "intermedia_electricidad": lambda n: "interm" in n  and ("elec" in n),
+    "consumo_gas":             lambda n: "consumo" in n and "gas"  in n,
+    "intermedia_gas":          lambda n: "interm" in n  and "gas"  in n,
+}
 
 NOMBRES_FACULTADES = {
     3001: "Facultad de Arquitectura y Urbanismo",
@@ -71,11 +77,11 @@ SUPERFICIES_CUBIERTAS = {
 
 
 # ============================================================
-# CARGA DE DATOS DESDE GOOGLE DRIVE (gdown)
+# DESCARGA Y LECTURA DE CSVs DESDE LA CARPETA DE DRIVE
 # ============================================================
 
 def _leer_csv_con_fallback(path: str) -> pd.DataFrame:
-    """Intenta varias combinaciones de separador/encoding hasta acertar."""
+    """Prueba combinaciones de separador/encoding habituales en CSVs de Excel."""
     intentos = [
         {"sep": ",", "encoding": "utf-8"},
         {"sep": ";", "encoding": "utf-8"},
@@ -85,11 +91,10 @@ def _leer_csv_con_fallback(path: str) -> pd.DataFrame:
     for kwargs in intentos:
         try:
             df = pd.read_csv(path, **kwargs)
-            if df.shape[1] > 1:  # más de una columna → el separador es correcto
+            if df.shape[1] > 1:
                 return df
         except Exception:
             continue
-    # último intento, sin overrides
     return pd.read_csv(path)
 
 
@@ -106,27 +111,62 @@ def _normalizar_columnas(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=3600, show_spinner="Cargando CSV desde Google Drive...")
-def cargar_csv(file_id: str) -> pd.DataFrame:
-    if not file_id or file_id.startswith("REEMPLAZAR_"):
-        raise ValueError(f"ID de archivo no configurado: {file_id}")
+def _clasificar_archivo(nombre: str) -> str | None:
+    """Devuelve la clave del dataset según el nombre del archivo, o None."""
+    n = nombre.lower()
+    # El orden importa: primero "intermedia", luego "consumo"
+    for clave in (
+        "intermedia_electricidad",
+        "intermedia_gas",
+        "consumo_electricidad",
+        "consumo_gas",
+    ):
+        if PATRONES[clave](n):
+            return clave
+    return None
 
-    with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp:
-        tmp_path = tmp.name
-    try:
-        gdown.download(id=file_id, output=tmp_path, quiet=True, fuzzy=True)
-        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
-            raise RuntimeError(f"gdown no descargó datos para el archivo {file_id}")
-        df = _leer_csv_con_fallback(tmp_path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
 
-    return _normalizar_columnas(df)
+@st.cache_data(ttl=3600, show_spinner="Descargando CSV desde Google Drive...")
+def cargar_csvs_desde_drive() -> dict:
+    """
+    Descarga la carpeta completa con gdown y devuelve un dict:
+        { "nombre_original.csv": DataFrame | None, ... }
+    El resultado se cachea 1 hora para no golpear Drive en cada interacción.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        gdown.download_folder(
+            url=CARPETA_DRIVE_URL,
+            output=tmpdir,
+            quiet=True,
+            use_cookies=False,     # obligatorio en Streamlit Cloud
+            remaining_ok=True,     # no aborta si un archivo puntual falla
+        )
+
+        # Aceptamos .csv y .CSV, planos o en subcarpetas
+        rutas = glob.glob(os.path.join(tmpdir, "**", "*.csv"), recursive=True)
+        rutas += glob.glob(os.path.join(tmpdir, "**", "*.CSV"), recursive=True)
+
+        if not rutas:
+            raise RuntimeError(
+                "No se encontró ningún CSV en la carpeta. "
+                f"Contenido descargado: {os.listdir(tmpdir) or 'vacío'}. "
+                "Verificá que la carpeta siga siendo pública."
+            )
+
+        csvs = {}
+        for ruta in rutas:
+            nombre = os.path.basename(ruta)
+            try:
+                df = _normalizar_columnas(_leer_csv_con_fallback(ruta))
+                csvs[nombre] = df
+            except Exception:
+                csvs[nombre] = None
+
+        return csvs
 
 
 # ============================================================
-# PREPARACIÓN DE DATOS
+# LIMPIEZA Y CRUCE DE DATOS
 # ============================================================
 
 def limpiar_cobertura(serie: pd.Series) -> pd.Series:
@@ -159,8 +199,14 @@ def preparar_datos(
         df["ano"] = df["ano"].astype(int)
 
     df[col_consumo] = pd.to_numeric(df[col_consumo], errors="coerce").fillna(0.0)
-    cobertura_col = "porcentaje_cobertura" if "porcentaje_cobertura" in df.columns else None
-    factor = limpiar_cobertura(df[cobertura_col]) if cobertura_col else pd.Series(1.0, index=df.index)
+    cobertura_col = (
+        "porcentaje_cobertura" if "porcentaje_cobertura" in df.columns else None
+    )
+    factor = (
+        limpiar_cobertura(df[cobertura_col])
+        if cobertura_col
+        else pd.Series(1.0, index=df.index)
+    )
 
     df["consumo_ajustado"] = df[col_consumo] * factor
     df["facultad"] = df["id_dependencias"].map(NOMBRES_FACULTADES)
@@ -172,24 +218,62 @@ def preparar_datos(
 # ============================================================
 
 st.title("⚡ Gestión y Análisis de Consumo Energético — UNLP")
-st.markdown("*Dashboard conectado a CSV en Google Drive y desplegado en Streamlit.*")
+st.markdown("*Dashboard conectado a la carpeta de Google Drive y desplegado en Streamlit.*")
 
-ids_sin_configurar = [k for k, v in CSV_IDS.items() if not v or v.startswith("REEMPLAZAR_")]
-if ids_sin_configurar:
-    st.warning(
-        "Configura los IDs reales de tus CSV en Google Drive dentro de CSV_IDS antes de publicar: "
-        + ", ".join(ids_sin_configurar)
+try:
+    csvs = cargar_csvs_desde_drive()
+except Exception as e:
+    st.error(f"❌ Error al descargar la carpeta de Google Drive:\n\n`{e}`")
+    st.stop()
+
+# --- Diagnóstico visible: qué archivos se detectaron ---
+with st.expander("🔍 Diagnóstico: archivos detectados en la carpeta de Drive", expanded=False):
+    for nombre, df in csvs.items():
+        if df is None:
+            st.warning(f"❌ `{nombre}` — no se pudo leer")
+        else:
+            clasif = _clasificar_archivo(nombre) or "sin clasificar"
+            st.success(
+                f"✅ `{nombre}` → **{clasif}** — "
+                f"{df.shape[0]} filas × {df.shape[1]} columnas"
+            )
+
+# --- Clasificar y asignar cada CSV a su dataset ---
+mapeo: dict[str, pd.DataFrame] = {}
+for nombre, df in csvs.items():
+    if df is None:
+        continue
+    clasif = _clasificar_archivo(nombre)
+    if clasif is None:
+        continue
+    if clasif in mapeo:
+        st.warning(
+            f"Hay más de un archivo clasificado como `{clasif}`. "
+            f"Se está usando `{nombre}`; revisá el diagnóstico si no es el correcto."
+        )
+        continue
+    mapeo[clasif] = df
+
+requeridos = [
+    "consumo_electricidad",
+    "intermedia_electricidad",
+    "consumo_gas",
+    "intermedia_gas",
+]
+faltantes = [k for k in requeridos if k not in mapeo]
+if faltantes:
+    st.error(
+        "No se encontraron los siguientes archivos necesarios: "
+        + ", ".join(f"`{k}`" for k in faltantes)
+        + ". Revisá el diagnóstico de arriba y ajustá los patrones en `PATRONES` si el nombre del archivo es distinto."
     )
     st.stop()
 
-try:
-    df_elec_raw = cargar_csv(CSV_IDS["consumo_electricidad"])
-    df_int_elec = cargar_csv(CSV_IDS["intermedia_electricidad"])
-    df_gas_raw = cargar_csv(CSV_IDS["consumo_gas"])
-    df_int_gas = cargar_csv(CSV_IDS["intermedia_gas"])
-except Exception as e:
-    st.error(f"Error al descargar o leer los CSV desde Google Drive: {e}")
-    st.stop()
+df_elec_raw = mapeo["consumo_electricidad"]
+df_int_elec = mapeo["intermedia_electricidad"]
+df_gas_raw = mapeo["consumo_gas"]
+df_int_gas = mapeo["intermedia_gas"]
+
 
 # --- Barra lateral ---
 st.sidebar.title("Navegación")
@@ -202,9 +286,6 @@ opcion = st.sidebar.radio(
         "Indicadores Eficiencia (m²)",
     ],
 )
-
-st.sidebar.markdown("---")
-st.sidebar.caption("Fuente: carpeta pública de Google Drive configurada en `CSV_IDS`.")
 
 
 # --- Vista: Inicio ---
@@ -238,7 +319,6 @@ elif opcion == "Consumo Eléctrico":
         st.warning("No se encontraron registros eléctricos para las facultades 3001–3017.")
         st.stop()
 
-    # Respetamos el pedido: solo 2019 o 2025
     anios_disponibles = sorted(a for a in df_elec["ano"].unique() if a in ANIOS_OBJETIVO)
     if not anios_disponibles:
         st.warning("No hay datos eléctricos para los años 2019 o 2025.")
