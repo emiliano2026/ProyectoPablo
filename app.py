@@ -1,3 +1,7 @@
+import os
+import tempfile
+
+import gdown
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -9,15 +13,21 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Reemplaza estos valores por el ID de cada archivo CSV en Google Drive
-# Ejemplo de enlace de Drive: https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing
-# El ID es: 1AbCdEfGhIjKlMnOpQrStUvWxYz
+# ============================================================
+# CONFIGURACIÓN DE ARCHIVOS EN GOOGLE DRIVE
+# ------------------------------------------------------------
+# Abrí cada CSV en Drive y copiá el ID desde la URL:
+#   https://drive.google.com/file/d/<ESTE_ES_EL_ID>/view
+# La carpeta debe estar compartida como "Cualquier persona con el enlace".
+# ============================================================
 CSV_IDS = {
     "consumo_electricidad": "REEMPLAZAR_ID_CONSUMO_ELECTRICIDAD",
     "intermedia_electricidad": "REEMPLAZAR_ID_INTERMEDIA_ELECTRICIDAD",
     "consumo_gas": "REEMPLAZAR_ID_CONSUMO_GAS",
     "intermedia_gas": "REEMPLAZAR_ID_INTERMEDIA_GAS",
 }
+
+ANIOS_OBJETIVO = [2019, 2025]
 
 NOMBRES_FACULTADES = {
     3001: "Facultad de Arquitectura y Urbanismo",
@@ -60,27 +70,64 @@ SUPERFICIES_CUBIERTAS = {
 }
 
 
-def url_drive_csv(file_id: str) -> str:
-    return f"https://drive.google.com/uc?export=download&id={file_id}"
+# ============================================================
+# CARGA DE DATOS DESDE GOOGLE DRIVE (gdown)
+# ============================================================
+
+def _leer_csv_con_fallback(path: str) -> pd.DataFrame:
+    """Intenta varias combinaciones de separador/encoding hasta acertar."""
+    intentos = [
+        {"sep": ",", "encoding": "utf-8"},
+        {"sep": ";", "encoding": "utf-8"},
+        {"sep": ";", "encoding": "latin-1"},
+        {"sep": ",", "encoding": "latin-1"},
+    ]
+    for kwargs in intentos:
+        try:
+            df = pd.read_csv(path, **kwargs)
+            if df.shape[1] > 1:  # más de una columna → el separador es correcto
+                return df
+        except Exception:
+            continue
+    # último intento, sin overrides
+    return pd.read_csv(path)
 
 
-@st.cache_data(ttl=3600, show_spinner="Cargando CSV desde Google Drive...")
-def cargar_csv(file_id: str) -> pd.DataFrame:
-    df = pd.read_csv(url_drive_csv(file_id))
+def _normalizar_columnas(df: pd.DataFrame) -> pd.DataFrame:
     df.columns = [
         col.strip()
         .lower()
         .replace(" ", "_")
         .replace("ñ", "n")
-        .replace("á", "a")
-        .replace("é", "e")
-        .replace("í", "i")
-        .replace("ó", "o")
-        .replace("ú", "u")
+        .replace("á", "a").replace("é", "e").replace("í", "i")
+        .replace("ó", "o").replace("ú", "u")
         for col in df.columns
     ]
     return df
 
+
+@st.cache_data(ttl=3600, show_spinner="Cargando CSV desde Google Drive...")
+def cargar_csv(file_id: str) -> pd.DataFrame:
+    if not file_id or file_id.startswith("REEMPLAZAR_"):
+        raise ValueError(f"ID de archivo no configurado: {file_id}")
+
+    with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        gdown.download(id=file_id, output=tmp_path, quiet=True, fuzzy=True)
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            raise RuntimeError(f"gdown no descargó datos para el archivo {file_id}")
+        df = _leer_csv_con_fallback(tmp_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    return _normalizar_columnas(df)
+
+
+# ============================================================
+# PREPARACIÓN DE DATOS
+# ============================================================
 
 def limpiar_cobertura(serie: pd.Series) -> pd.Series:
     limpia = serie.astype(str).str.replace("%", "", regex=False).str.strip()
@@ -88,7 +135,12 @@ def limpiar_cobertura(serie: pd.Series) -> pd.Series:
     return valores.where(valores <= 1.0, valores / 100.0)
 
 
-def preparar_datos(df_consumo: pd.DataFrame, df_intermedia: pd.DataFrame, col_consumo: str, col_medidor: str) -> pd.DataFrame:
+def preparar_datos(
+    df_consumo: pd.DataFrame,
+    df_intermedia: pd.DataFrame,
+    col_consumo: str,
+    col_medidor: str,
+) -> pd.DataFrame:
     df_c = df_consumo.copy()
     df_i = df_intermedia.copy()
 
@@ -115,6 +167,10 @@ def preparar_datos(df_consumo: pd.DataFrame, df_intermedia: pd.DataFrame, col_co
     return df
 
 
+# ============================================================
+# INTERFAZ PRINCIPAL
+# ============================================================
+
 st.title("⚡ Gestión y Análisis de Consumo Energético — UNLP")
 st.markdown("*Dashboard conectado a CSV en Google Drive y desplegado en Streamlit.*")
 
@@ -135,6 +191,7 @@ except Exception as e:
     st.error(f"Error al descargar o leer los CSV desde Google Drive: {e}")
     st.stop()
 
+# --- Barra lateral ---
 st.sidebar.title("Navegación")
 opcion = st.sidebar.radio(
     "Selecciona una vista:",
@@ -146,6 +203,11 @@ opcion = st.sidebar.radio(
     ],
 )
 
+st.sidebar.markdown("---")
+st.sidebar.caption("Fuente: carpeta pública de Google Drive configurada en `CSV_IDS`.")
+
+
+# --- Vista: Inicio ---
 if opcion == "Inicio & KPIs":
     st.subheader("📍 Estado General del Sistema")
     col1, col2, col3 = st.columns(3)
@@ -156,8 +218,13 @@ if opcion == "Inicio & KPIs":
     with col3:
         st.metric("Período Comparativo", "2019 vs 2025")
 
-    st.info("Usa el menú lateral para explorar el consumo eléctrico, el consumo de gas y el indicador por m² cubierto.")
+    st.info(
+        "Usa el menú lateral para explorar el consumo eléctrico, el consumo de gas "
+        "y el indicador por m² cubierto."
+    )
 
+
+# --- Vista: Consumo Eléctrico ---
 elif opcion == "Consumo Eléctrico":
     st.subheader("⚡ Consumo Eléctrico Ajustado")
     df_elec = preparar_datos(
@@ -171,8 +238,17 @@ elif opcion == "Consumo Eléctrico":
         st.warning("No se encontraron registros eléctricos para las facultades 3001–3017.")
         st.stop()
 
-    anios = sorted(df_elec["ano"].unique())
-    anio_sel = st.selectbox("Selecciona un año:", anios, index=len(anios) - 1)
+    # Respetamos el pedido: solo 2019 o 2025
+    anios_disponibles = sorted(a for a in df_elec["ano"].unique() if a in ANIOS_OBJETIVO)
+    if not anios_disponibles:
+        st.warning("No hay datos eléctricos para los años 2019 o 2025.")
+        st.stop()
+
+    anio_sel = st.selectbox(
+        "Selecciona un año:",
+        anios_disponibles,
+        index=len(anios_disponibles) - 1,
+    )
     df_anio = df_elec[df_elec["ano"] == anio_sel]
 
     df_agrupado = (
@@ -187,7 +263,10 @@ elif opcion == "Consumo Eléctrico":
         y="facultad",
         orientation="h",
         title=f"Consumo Eléctrico Ajustado por Facultad ({anio_sel})",
-        labels={"consumo_ajustado": "Consumo Ajustado (kWh)", "facultad": "Facultad"},
+        labels={
+            "consumo_ajustado": "Consumo Ajustado (kWh)",
+            "facultad": "Facultad",
+        },
         color_discrete_sequence=["teal"],
     )
     st.plotly_chart(fig_bar, use_container_width=True)
@@ -205,10 +284,15 @@ elif opcion == "Consumo Eléctrico":
             color="facultad",
             markers=True,
             title=f"Evolución Mensual del Consumo Eléctrico ({anio_sel})",
-            labels={"consumo_ajustado": "Consumo Ajustado (kWh)", "mes": "Mes"},
+            labels={
+                "consumo_ajustado": "Consumo Ajustado (kWh)",
+                "mes": "Mes",
+            },
         )
         st.plotly_chart(fig_line, use_container_width=True)
 
+
+# --- Vista: Consumo de Gas ---
 elif opcion == "Consumo de Gas":
     st.subheader("🔥 Consumo de Gas Ajustado (2019 vs 2025)")
     df_gas = preparar_datos(
@@ -222,8 +306,15 @@ elif opcion == "Consumo de Gas":
         st.warning("No se encontraron registros de gas para las facultades 3001–3017.")
         st.stop()
 
-    df_comp = df_gas.groupby(["ano", "facultad"], as_index=False)["consumo_ajustado"].sum()
-    df_comp = df_comp[df_comp["ano"].isin([2019, 2025])].copy()
+    df_comp = (
+        df_gas.groupby(["ano", "facultad"], as_index=False)["consumo_ajustado"].sum()
+    )
+    df_comp = df_comp[df_comp["ano"].isin(ANIOS_OBJETIVO)].copy()
+
+    if df_comp.empty:
+        st.warning("No hay datos de gas para los años 2019 o 2025.")
+        st.stop()
+
     df_comp["ano_label"] = df_comp["ano"].astype(str)
 
     fig_comp = px.bar(
@@ -242,6 +333,8 @@ elif opcion == "Consumo de Gas":
     )
     st.plotly_chart(fig_comp, use_container_width=True)
 
+
+# --- Vista: Eficiencia por m² ---
 elif opcion == "Indicadores Eficiencia (m²)":
     st.subheader("📊 Consumo Eléctrico Específico por m² Cubierto (2025)")
     df_elec = preparar_datos(
