@@ -1,6 +1,8 @@
 import os
+import re
 import glob
 import tempfile
+import unicodedata
 
 import gdown
 import pandas as pd
@@ -16,9 +18,6 @@ st.set_page_config(
 
 # ============================================================
 # CONFIGURACIÓN: carpeta pública de Google Drive con los CSV
-# ------------------------------------------------------------
-# La carpeta debe estar compartida como
-# "Cualquier persona con el enlace puede ver".
 # ============================================================
 CARPETA_DRIVE_URL = (
     "https://drive.google.com/drive/folders/1pRSys-LCNFFrGpyqubwFNO74LFZcySph"
@@ -26,13 +25,15 @@ CARPETA_DRIVE_URL = (
 
 ANIOS_OBJETIVO = [2019, 2025]
 
-# Palabras clave para clasificar automáticamente cada CSV por su nombre.
-# Si algún archivo no se detecta, revisá el diagnóstico en la app y ajustá acá.
 PATRONES = {
-    "consumo_electricidad":    lambda n: "consumo" in n and ("elec" in n),
-    "intermedia_electricidad": lambda n: "interm" in n  and ("elec" in n),
-    "consumo_gas":             lambda n: "consumo" in n and "gas"  in n,
-    "intermedia_gas":          lambda n: "interm" in n  and "gas"  in n,
+    "consumo_electricidad":    lambda n: "consumo" in n and "elec" in n,
+    "intermedia_electricidad": lambda n: "interm" in n and "elec" in n,
+    "consumo_gas":             lambda n: "consumo" in n and "gas" in n,
+    "intermedia_gas":          lambda n: "interm" in n and "gas" in n,
+    "dependencias":            lambda n: "dependencias" in n,
+    "construcciones":          lambda n: "03.construcciones" in n or (
+        "construcciones" in n and "historial" not in n
+    ),
 }
 
 NOMBRES_FACULTADES = {
@@ -77,80 +78,90 @@ SUPERFICIES_CUBIERTAS = {
 
 
 # ============================================================
-# DESCARGA Y LECTURA DE CSVs DESDE LA CARPETA DE DRIVE
+# UTILIDADES DE LECTURA Y NORMALIZACIÓN
 # ============================================================
 
+def _quitar_acentos(texto: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", texto)
+    return "".join(c for c in nfkd if not unicodedata.combining(c))
+
+
 def _leer_csv_con_fallback(path: str) -> pd.DataFrame:
-    """Prueba combinaciones de separador/encoding habituales en CSVs de Excel."""
+    """Lee CSVs exportados desde Excel en español (prioriza ';' y encodings Windows/UTF-8)."""
     intentos = [
-        {"sep": ",", "encoding": "utf-8"},
-        {"sep": ";", "encoding": "utf-8"},
+        {"sep": ";", "encoding": "utf-8-sig"},
+        {"sep": ";", "encoding": "cp1252"},
         {"sep": ";", "encoding": "latin-1"},
-        {"sep": ",", "encoding": "latin-1"},
+        {"sep": ",", "encoding": "utf-8-sig"},
+        {"sep": ",", "encoding": "cp1252"},
     ]
     for kwargs in intentos:
         try:
             df = pd.read_csv(path, **kwargs)
             if df.shape[1] > 1:
                 return df
+        except UnicodeDecodeError:
+            continue
         except Exception:
             continue
-    return pd.read_csv(path)
+    return pd.read_csv(path, sep=None, engine="python", encoding="latin-1")
 
 
 def _normalizar_columnas(df: pd.DataFrame) -> pd.DataFrame:
-    df.columns = [
-        col.strip()
-        .lower()
-        .replace(" ", "_")
-        .replace("ñ", "n")
-        .replace("á", "a").replace("é", "e").replace("í", "i")
-        .replace("ó", "o").replace("ú", "u")
-        for col in df.columns
-    ]
+    cols_limpias = []
+    for col in df.columns:
+        c = _quitar_acentos(str(col).strip().lower())
+        c = re.sub(r"[^a-z0-9]+", "_", c).strip("_")
+        # Corrige casos donde 'Año' perdió la 'ñ' antes de normalizar (ej. 'a_o' -> 'ano')
+        if c in ("a_o", "ao", "anio"):
+            c = "ano"
+        cols_limpias.append(c)
+    df.columns = cols_limpias
     return df
 
 
 def _clasificar_archivo(nombre: str) -> str | None:
-    """Devuelve la clave del dataset según el nombre del archivo, o None."""
-    n = nombre.lower()
-    # El orden importa: primero "intermedia", luego "consumo"
-    for clave in (
+    n = _quitar_acentos(nombre.lower())
+    orden = (
         "intermedia_electricidad",
         "intermedia_gas",
         "consumo_electricidad",
         "consumo_gas",
-    ):
+        "dependencias",
+        "construcciones",
+    )
+    for clave in orden:
         if PATRONES[clave](n):
             return clave
     return None
 
 
 @st.cache_data(ttl=3600, show_spinner="Descargando CSV desde Google Drive...")
-def cargar_csvs_desde_drive() -> dict:
-    """
-    Descarga la carpeta completa con gdown y devuelve un dict:
-        { "nombre_original.csv": DataFrame | None, ... }
-    El resultado se cachea 1 hora para no golpear Drive en cada interacción.
-    """
+def cargar_csvs_desde_drive() -> dict[str, pd.DataFrame | None]:
     with tempfile.TemporaryDirectory() as tmpdir:
-        gdown.download_folder(
-            url=CARPETA_DRIVE_URL,
-            output=tmpdir,
-            quiet=True,
-            use_cookies=False,     # obligatorio en Streamlit Cloud
-            remaining_ok=True,     # no aborta si un archivo puntual falla
-        )
+        try:
+            gdown.download_folder(
+                url=CARPETA_DRIVE_URL,
+                output=tmpdir,
+                quiet=True,
+                use_cookies=False,
+                remaining_ok=True,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Fallo en gdown.download_folder: {exc}. "
+                "Asegurate de tener gdown>=5.1.0 en requirements.txt."
+            )
 
-        # Aceptamos .csv y .CSV, planos o en subcarpetas
         rutas = glob.glob(os.path.join(tmpdir, "**", "*.csv"), recursive=True)
         rutas += glob.glob(os.path.join(tmpdir, "**", "*.CSV"), recursive=True)
+        rutas = sorted(set(rutas))
 
         if not rutas:
             raise RuntimeError(
-                "No se encontró ningún CSV en la carpeta. "
-                f"Contenido descargado: {os.listdir(tmpdir) or 'vacío'}. "
-                "Verificá que la carpeta siga siendo pública."
+                "No se descargó ningún CSV desde la carpeta de Drive. "
+                f"Contenido temporal: {os.listdir(tmpdir) or 'vacío'}. "
+                "Verificá que la carpeta sea pública ('Cualquier persona con el enlace')."
             )
 
         csvs = {}
@@ -169,9 +180,21 @@ def cargar_csvs_desde_drive() -> dict:
 # LIMPIEZA Y CRUCE DE DATOS
 # ============================================================
 
+def a_numero(serie: pd.Series, default: float | None = None) -> pd.Series:
+    """Convierte strings numéricos con coma decimal o '%' a float."""
+    s = (
+        serie.astype(str)
+        .str.replace("%", "", regex=False)
+        .str.replace(",", ".", regex=False)
+        .str.strip()
+    )
+    num = pd.to_numeric(s, errors="coerce")
+    return num.fillna(default) if default is not None else num
+
+
 def limpiar_cobertura(serie: pd.Series) -> pd.Series:
-    limpia = serie.astype(str).str.replace("%", "", regex=False).str.strip()
-    valores = pd.to_numeric(limpia, errors="coerce").fillna(100.0)
+    valores = a_numero(serie, default=100.0)
+    # Si viene como 50 o 100 (porcentaje), lo pasa a 0.50 o 1.00; si ya viene como 0.5, lo deja igual
     return valores.where(valores <= 1.0, valores / 100.0)
 
 
@@ -184,31 +207,40 @@ def preparar_datos(
     df_c = df_consumo.copy()
     df_i = df_intermedia.copy()
 
-    df_c[col_medidor] = pd.to_numeric(df_c[col_medidor], errors="coerce")
-    df_i[col_medidor] = pd.to_numeric(df_i[col_medidor], errors="coerce")
-    df_i["id_dependencias"] = pd.to_numeric(df_i["id_dependencias"], errors="coerce")
+    df_c[col_medidor] = a_numero(df_c[col_medidor])
+    df_i[col_medidor] = a_numero(df_i[col_medidor])
+    df_i["id_dependencias"] = a_numero(df_i["id_dependencias"])
 
-    df = df_c.merge(df_i, on=col_medidor, how="inner")
-    df = df.dropna(subset=["id_dependencias"])
+    # Agrupamos cobertura por medidor y dependencia para evitar duplicar consumos si hay varias sedes
+    agg_cols = {"porcentaje_cobertura": lambda s: limpiar_cobertura(s).sum()} if "porcentaje_cobertura" in df_i.columns else {}
+    if agg_cols:
+        df_i["factor"] = limpiar_cobertura(df_i["porcentaje_cobertura"])
+        df_i_grp = (
+            df_i.dropna(subset=[col_medidor, "id_dependencias"])
+            .groupby([col_medidor, "id_dependencias"], as_index=False)["factor"]
+            .sum()
+        )
+    else:
+        df_i_grp = (
+            df_i.dropna(subset=[col_medidor, "id_dependencias"])[[col_medidor, "id_dependencias"]]
+            .drop_duplicates()
+        )
+        df_i_grp["factor"] = 1.0
+
+    df = df_c.merge(df_i_grp, on=col_medidor, how="inner")
     df["id_dependencias"] = df["id_dependencias"].astype(int)
     df = df[df["id_dependencias"].between(3001, 3017)].copy()
 
     if "ano" in df.columns:
-        df["ano"] = pd.to_numeric(df["ano"], errors="coerce")
+        df["ano"] = a_numero(df["ano"])
         df = df.dropna(subset=["ano"])
         df["ano"] = df["ano"].astype(int)
 
-    df[col_consumo] = pd.to_numeric(df[col_consumo], errors="coerce").fillna(0.0)
-    cobertura_col = (
-        "porcentaje_cobertura" if "porcentaje_cobertura" in df.columns else None
-    )
-    factor = (
-        limpiar_cobertura(df[cobertura_col])
-        if cobertura_col
-        else pd.Series(1.0, index=df.index)
-    )
+    if "mes" in df.columns:
+        df["mes"] = a_numero(df["mes"], default=0).astype(int)
 
-    df["consumo_ajustado"] = df[col_consumo] * factor
+    df[col_consumo] = a_numero(df[col_consumo], default=0.0)
+    df["consumo_ajustado"] = df[col_consumo] * df["factor"]
     df["facultad"] = df["id_dependencias"].map(NOMBRES_FACULTADES)
     return df
 
@@ -226,7 +258,6 @@ except Exception as e:
     st.error(f"❌ Error al descargar la carpeta de Google Drive:\n\n`{e}`")
     st.stop()
 
-# --- Diagnóstico visible: qué archivos se detectaron ---
 with st.expander("🔍 Diagnóstico: archivos detectados en la carpeta de Drive", expanded=False):
     for nombre, df in csvs.items():
         if df is None:
@@ -235,24 +266,16 @@ with st.expander("🔍 Diagnóstico: archivos detectados en la carpeta de Drive"
             clasif = _clasificar_archivo(nombre) or "sin clasificar"
             st.success(
                 f"✅ `{nombre}` → **{clasif}** — "
-                f"{df.shape[0]} filas × {df.shape[1]} columnas"
+                f"{df.shape[0]} filas × {df.shape[1]} columnas | cols: `{list(df.columns)}`"
             )
 
-# --- Clasificar y asignar cada CSV a su dataset ---
 mapeo: dict[str, pd.DataFrame] = {}
 for nombre, df in csvs.items():
     if df is None:
         continue
     clasif = _clasificar_archivo(nombre)
-    if clasif is None:
-        continue
-    if clasif in mapeo:
-        st.warning(
-            f"Hay más de un archivo clasificado como `{clasif}`. "
-            f"Se está usando `{nombre}`; revisá el diagnóstico si no es el correcto."
-        )
-        continue
-    mapeo[clasif] = df
+    if clasif and clasif not in mapeo:
+        mapeo[clasif] = df
 
 requeridos = [
     "consumo_electricidad",
@@ -265,7 +288,6 @@ if faltantes:
     st.error(
         "No se encontraron los siguientes archivos necesarios: "
         + ", ".join(f"`{k}`" for k in faltantes)
-        + ". Revisá el diagnóstico de arriba y ajustá los patrones en `PATRONES` si el nombre del archivo es distinto."
     )
     st.stop()
 
@@ -273,7 +295,6 @@ df_elec_raw = mapeo["consumo_electricidad"]
 df_int_elec = mapeo["intermedia_electricidad"]
 df_gas_raw = mapeo["consumo_gas"]
 df_int_gas = mapeo["intermedia_gas"]
-
 
 # --- Barra lateral ---
 st.sidebar.title("Navegación")
@@ -287,25 +308,17 @@ opcion = st.sidebar.radio(
     ],
 )
 
-
-# --- Vista: Inicio ---
 if opcion == "Inicio & KPIs":
     st.subheader("📍 Estado General del Sistema")
     col1, col2, col3 = st.columns(3)
-    with col1:
-        st.metric("Facultades Monitoreadas", "17")
-    with col2:
-        st.metric("Fuentes Energéticas", "Electricidad y Gas")
-    with col3:
-        st.metric("Período Comparativo", "2019 vs 2025")
-
+    col1.metric("Facultades Monitoreadas", "17")
+    col2.metric("Fuentes Energéticas", "Electricidad y Gas")
+    col3.metric("Período Comparativo", "2019 vs 2025")
     st.info(
         "Usa el menú lateral para explorar el consumo eléctrico, el consumo de gas "
         "y el indicador por m² cubierto."
     )
 
-
-# --- Vista: Consumo Eléctrico ---
 elif opcion == "Consumo Eléctrico":
     st.subheader("⚡ Consumo Eléctrico Ajustado")
     df_elec = preparar_datos(
@@ -321,14 +334,10 @@ elif opcion == "Consumo Eléctrico":
 
     anios_disponibles = sorted(a for a in df_elec["ano"].unique() if a in ANIOS_OBJETIVO)
     if not anios_disponibles:
-        st.warning("No hay datos eléctricos para los años 2019 o 2025.")
+        st.warning(f"No hay datos eléctricos para {ANIOS_OBJETIVO}. Años hallados: {sorted(df_elec['ano'].unique())}")
         st.stop()
 
-    anio_sel = st.selectbox(
-        "Selecciona un año:",
-        anios_disponibles,
-        index=len(anios_disponibles) - 1,
-    )
+    anio_sel = st.selectbox("Selecciona un año:", anios_disponibles, index=len(anios_disponibles) - 1)
     df_anio = df_elec[df_elec["ano"] == anio_sel]
 
     df_agrupado = (
@@ -343,17 +352,16 @@ elif opcion == "Consumo Eléctrico":
         y="facultad",
         orientation="h",
         title=f"Consumo Eléctrico Ajustado por Facultad ({anio_sel})",
-        labels={
-            "consumo_ajustado": "Consumo Ajustado (kWh)",
-            "facultad": "Facultad",
-        },
+        labels={"consumo_ajustado": "Consumo Ajustado (kWh)", "facultad": "Facultad"},
         color_discrete_sequence=["teal"],
     )
     st.plotly_chart(fig_bar, use_container_width=True)
 
-    if "mes" in df_anio.columns:
+    # Solo graficamos evolución mensual cuando hay desagregación por mes (mes > 0)
+    if "mes" in df_anio.columns and (df_anio["mes"] > 0).any():
         df_mensual = (
-            df_anio.groupby(["mes", "facultad"], as_index=False)["consumo_ajustado"]
+            df_anio[df_anio["mes"] > 0]
+            .groupby(["mes", "facultad"], as_index=False)["consumo_ajustado"]
             .sum()
             .sort_values(by="mes")
         )
@@ -364,15 +372,12 @@ elif opcion == "Consumo Eléctrico":
             color="facultad",
             markers=True,
             title=f"Evolución Mensual del Consumo Eléctrico ({anio_sel})",
-            labels={
-                "consumo_ajustado": "Consumo Ajustado (kWh)",
-                "mes": "Mes",
-            },
+            labels={"consumo_ajustado": "Consumo Ajustado (kWh)", "mes": "Mes"},
         )
         st.plotly_chart(fig_line, use_container_width=True)
+    else:
+        st.caption(f"ℹ️ Los datos del año {anio_sel} corresponden a totales anuales consolidados (Mes = 0).")
 
-
-# --- Vista: Consumo de Gas ---
 elif opcion == "Consumo de Gas":
     st.subheader("🔥 Consumo de Gas Ajustado (2019 vs 2025)")
     df_gas = preparar_datos(
@@ -387,12 +392,13 @@ elif opcion == "Consumo de Gas":
         st.stop()
 
     df_comp = (
-        df_gas.groupby(["ano", "facultad"], as_index=False)["consumo_ajustado"].sum()
+        df_gas[df_gas["ano"].isin(ANIOS_OBJETIVO)]
+        .groupby(["ano", "facultad"], as_index=False)["consumo_ajustado"]
+        .sum()
     )
-    df_comp = df_comp[df_comp["ano"].isin(ANIOS_OBJETIVO)].copy()
 
     if df_comp.empty:
-        st.warning("No hay datos de gas para los años 2019 o 2025.")
+        st.warning(f"No hay datos de gas para {ANIOS_OBJETIVO}. Años hallados: {sorted(df_gas['ano'].unique())}")
         st.stop()
 
     df_comp["ano_label"] = df_comp["ano"].astype(str)
@@ -413,8 +419,6 @@ elif opcion == "Consumo de Gas":
     )
     st.plotly_chart(fig_comp, use_container_width=True)
 
-
-# --- Vista: Eficiencia por m² ---
 elif opcion == "Indicadores Eficiencia (m²)":
     st.subheader("📊 Consumo Eléctrico Específico por m² Cubierto (2025)")
     df_elec = preparar_datos(
