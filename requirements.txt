@@ -1,4 +1,4 @@
-import gdown
+import gdown>=5.1.0
 import pandas
 import streamlit
 import plotly
