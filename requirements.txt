@@ -1,4 +1,4 @@
 import gdown
-import pandas as pd
-import streamlit as st
+import pandas
+import streamlit
 import plotly
