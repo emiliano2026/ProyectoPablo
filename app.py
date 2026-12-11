@@ -1,4 +1,6 @@
+import os
 import re
+import glob
 import unicodedata
 
 import pandas as pd
@@ -12,17 +14,14 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ============================================================
-# CONFIGURACIÓN: URLs directas de los 4 CSV requeridos en Drive
-# ============================================================
-ARCHIVOS_DRIVE = {
-    "consumo_electricidad": "https://drive.google.com/uc?export=download&id=1AAIpZSPMptdLzgBKecWPYgT-IX-VPceN",
-    "intermedia_electricidad": "https://drive.google.com/uc?export=download&id=1O7wS8kaihVUvmoiHjr8FbwG-1hGcN79P",
-    "consumo_gas": "https://drive.google.com/uc?export=download&id=1JVBZkEHBgvcgH2NIBX4KrNP4143qXY5R",
-    "intermedia_gas": "https://drive.google.com/uc?export=download&id=12IROWm9TnO0rmKGo1CTsGq9zyFGQVwln",
-}
-
 ANIOS_OBJETIVO = [2019, 2025]
+
+PATRONES = {
+    "consumo_electricidad":    lambda n: "consumo" in n and "elec" in n,
+    "intermedia_electricidad": lambda n: "interm" in n and "elec" in n,
+    "consumo_gas":             lambda n: "consumo" in n and "gas" in n,
+    "intermedia_gas":          lambda n: "interm" in n and "gas" in n,
+}
 
 NOMBRES_FACULTADES = {
     3001: "Facultad de Arquitectura y Urbanismo",
@@ -66,7 +65,7 @@ SUPERFICIES_CUBIERTAS = {
 
 
 # ============================================================
-# LECTURA DIRECTA Y NORMALIZACIÓN DE CSVs
+# LECTURA LOCAL DESDE EL REPOSITORIO GITHUB
 # ============================================================
 
 def _quitar_acentos(texto: str) -> str:
@@ -74,8 +73,19 @@ def _quitar_acentos(texto: str) -> str:
     return "".join(c for c in nfkd if not unicodedata.combining(c))
 
 
+def _leer_csv_seguro(path: str) -> pd.DataFrame:
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        for sep in (";", ","):
+            try:
+                df = pd.read_csv(path, sep=sep, encoding=enc)
+                if df.shape[1] > 1:
+                    return df
+            except Exception:
+                continue
+    return pd.read_csv(path, sep=None, engine="python", encoding="latin-1")
+
+
 def _normalizar_columnas(df: pd.DataFrame) -> pd.DataFrame:
-    # Descarta columnas vacías generadas por ';' sobrantes al final de cada fila
     df = df.loc[:, ~df.columns.astype(str).str.startswith("Unnamed")].copy()
     cols_limpias = []
     for col in df.columns:
@@ -88,14 +98,34 @@ def _normalizar_columnas(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=3600, show_spinner="Cargando datos desde Google Drive...")
-def cargar_csvs_desde_drive() -> dict[str, pd.DataFrame]:
-    datasets = {}
-    for clave, url in ARCHIVOS_DRIVE.items():
-        df = pd.read_csv(url, sep=";", encoding="latin-1")
-        df = _normalizar_columnas(df).dropna(how="all")
-        datasets[clave] = df
-    return datasets
+def _clasificar_archivo(nombre: str) -> str | None:
+    n = _quitar_acentos(nombre.lower())
+    for clave in (
+        "intermedia_electricidad",
+        "intermedia_gas",
+        "consumo_electricidad",
+        "consumo_gas",
+    ):
+        if PATRONES[clave](n):
+            return clave
+    return None
+
+
+@st.cache_data(show_spinner="Cargando CSV del repositorio...")
+def cargar_csvs_locales() -> dict[str, pd.DataFrame]:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    rutas = glob.glob(os.path.join(base_dir, "**", "*.csv"), recursive=True)
+    rutas += glob.glob(os.path.join(base_dir, "**", "*.CSV"), recursive=True)
+    rutas = sorted(set(rutas))
+
+    mapeo: dict[str, pd.DataFrame] = {}
+    for ruta in rutas:
+        nombre = os.path.basename(ruta)
+        clave = _clasificar_archivo(nombre)
+        if clave and clave not in mapeo:
+            df = _normalizar_columnas(_leer_csv_seguro(ruta)).dropna(how="all")
+            mapeo[clave] = df
+    return mapeo
 
 
 # ============================================================
@@ -170,15 +200,32 @@ def preparar_datos(
 # ============================================================
 
 st.title("⚡ Gestión y Análisis de Consumo Energético — UNLP")
-st.markdown("*Dashboard conectado a Google Drive y desplegado en Streamlit.*")
+st.markdown("*Dashboard conectado a los archivos CSV del repositorio en GitHub.*")
 
-try:
-    mapeo = cargar_csvs_desde_drive()
-except Exception as e:
-    st.error(f"❌ Error al leer los archivos CSV desde Google Drive:\n\n`{e}`")
+mapeo = cargar_csvs_locales()
+
+requeridos = [
+    "consumo_electricidad",
+    "intermedia_electricidad",
+    "consumo_gas",
+    "intermedia_gas",
+]
+faltantes = [k for k in requeridos if k not in mapeo]
+if faltantes:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    archivos_repo = [
+        os.path.relpath(p, base_dir)
+        for p in glob.glob(os.path.join(base_dir, "**", "*"), recursive=True)
+        if os.path.isfile(p)
+    ]
+    st.error(
+        "Faltan los siguientes CSV en el repositorio: "
+        + ", ".join(f"`{k}`" for k in faltantes)
+    )
+    st.write("Archivos detectados actualmente en el repositorio:", archivos_repo)
     st.stop()
 
-with st.expander("🔍 Diagnóstico: tablas cargadas desde Drive", expanded=False):
+with st.expander("🔍 Diagnóstico: tablas cargadas desde el repositorio", expanded=False):
     for clave, df in mapeo.items():
         st.success(
             f"✅ **{clave}** — {df.shape[0]} filas × {df.shape[1]} columnas | "
